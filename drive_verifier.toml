@@ -1,0 +1,271 @@
+# Linux SMART Drive Checker & Spec Comparator Configuration
+# Version 0.1
+
+[general]
+language = "es"
+allow_tolerances = true
+table_zoom_percent = 100
+
+[meta_tolerances.model]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Exact hardware model string required."
+
+[meta_tolerances.serial_number]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Exact unit serial number required."
+
+[meta_tolerances.firmware]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Exact firmware revision required."
+
+[meta_tolerances.health_status]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Semantic health status must match."
+
+[meta_tolerances.interface]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Bus protocol family (ATA/SATA vs NVMe) must match."
+
+[meta_tolerances.rotation_rate_rpm]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Spindle speed / SSD class must match."
+
+[meta_tolerances.capacity_gb]
+mode = "delta"
+min_delta = -1
+max_delta = 1
+rel_tol = 0
+norm_tol = 0
+reason = "Allows +-1.0 GB rounding differences between tools."
+
+[meta_tolerances.power_on_count]
+mode = "delta"
+min_delta = 0
+max_delta = 5
+rel_tol = 0
+norm_tol = 0
+reason = "Allows +0 to +5 boot/bench power cycles since seller screenshot."
+
+[meta_tolerances.power_on_hours]
+mode = "delta"
+min_delta = 0
+max_delta = 24
+rel_tol = 0
+norm_tol = 0
+reason = "Allows +0 to +24h for seller final wipe/packing + buyer bench testing."
+
+[meta_tolerances.temperature_c]
+mode = "ignore"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Ambient room & case airflow temperature varies independently of drive authenticity."
+
+[smart_tolerances."05"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Reallocated Sectors Count must not increase."
+
+[smart_tolerances."0A"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Spin Retry Count must not increase."
+
+[smart_tolerances."B7"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "SATA Downshift / Runtime Bad Block must not increase."
+
+[smart_tolerances."B8"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "End-to-End I/O EDC Error must not increase."
+
+[smart_tolerances."BB"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Reported Uncorrectable Errors must not increase."
+
+[smart_tolerances."BC"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Command Timeout count must not increase."
+
+[smart_tolerances."BD"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "High Fly Writes must not increase."
+
+[smart_tolerances."C5"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Current Pending Sector Count must not increase."
+
+[smart_tolerances."C6"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Offline Uncorrectable Sector Count must not increase."
+
+[smart_tolerances."C7"]
+mode = "exact"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "UltraDMA CRC Error Count must not increase."
+
+[smart_tolerances."04"]
+mode = "delta"
+min_delta = 0
+max_delta = 5
+rel_tol = 0
+norm_tol = 2
+reason = "Start/Stop Count increments by +1 per spin-up during verification."
+
+[smart_tolerances."09"]
+mode = "delta"
+min_delta = 0
+max_delta = 24
+rel_tol = 0
+norm_tol = 2
+reason = "Power-On Hours increments while drive is powered on for wipe/verification."
+
+[smart_tolerances."0C"]
+mode = "delta"
+min_delta = 0
+max_delta = 5
+rel_tol = 0
+norm_tol = 2
+reason = "Power Cycle Count increments by +1 each time drive is powered on."
+
+[smart_tolerances."C1"]
+mode = "delta"
+min_delta = 0
+max_delta = 15
+rel_tol = 0
+norm_tol = 2
+reason = "Load/Unload Cycle Count increments on spin-up, spin-down, and idle head parking."
+
+[smart_tolerances."F0"]
+mode = "delta"
+min_delta = 0
+max_delta = 24
+rel_tol = 0
+norm_tol = 2
+reason = "Head Flying Hours (low 24 bits on Seagate) increases alongside Power-On Hours."
+
+[smart_tolerances."F1"]
+mode = "delta"
+min_delta = 0
+max_delta = 500000
+rel_tol = 0.01
+norm_tol = 2
+reason = "Total Host Writes allows tiny variance if seller wiped/verified before shipping."
+
+[smart_tolerances."F2"]
+mode = "delta"
+min_delta = 0
+max_delta = 5000000
+rel_tol = 0.01
+norm_tol = 2
+reason = "Total Host Reads allows small read activity from kernel partition probe / short self-test."
+
+[smart_tolerances."01"]
+mode = "ignore"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Raw Read Error Rate is a vendor-specific rolling/packed metric (especially on Seagate)."
+
+[smart_tolerances."03"]
+mode = "delta"
+min_delta = -1000
+max_delta = 1000
+rel_tol = 0
+norm_tol = 5
+reason = "Spin-Up Time fluctuates slightly (ms) depending on PSU ramp and ambient temperature."
+
+[smart_tolerances."07"]
+mode = "ignore"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Seek Error Rate is a vendor-specific rolling/packed metric (especially on Seagate)."
+
+[smart_tolerances."BE"]
+mode = "ignore"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Airflow Temperature packs current/min/max Celsius bytes that vary with room temperature."
+
+[smart_tolerances."C2"]
+mode = "ignore"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Drive Temperature packs current/min/max Celsius bytes that vary with room temperature."
+
+[smart_tolerances."C3"]
+mode = "ignore"
+min_delta = 0
+max_delta = 0
+rel_tol = 0
+norm_tol = 0
+reason = "Hardware ECC Recovered is a continuous vendor-encoded counter on Seagate drives."
