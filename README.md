@@ -1,6 +1,6 @@
 # 🖴 hdd-verifyme
 
-SMART Drive Checker & Spec Comparator
+SMART Drive Checker & Spec Comparison Tool
 
 A cross-platform desktop utility built with **Python** and **PySide6** (`smartmontools` frontend) for inspecting drive SMART telemetry, running firmware self-tests, and performing granular, tolerance-aware comparisons against seller-published drive specification CSVs.
 
