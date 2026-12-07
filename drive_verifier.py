@@ -389,7 +389,7 @@ def build_default_app_config() -> AppConfig:
 def save_app_config(config: AppConfig, config_path: Path = DEFAULT_CONFIG_PATH) -> Path:
     """Serialize AppConfig (general settings + metadata & SMART tolerance rules) to TOML."""
     lines = [
-        "# Linux SMART Drive Checker & Spec Comparator Configuration",
+        "# Linux SMART Drive Checker & Spec Comparasion Configuration",
         f"# Version {APP_VERSION}",
         "",
         "[general]",
@@ -1653,6 +1653,7 @@ class CrystalDiskCloneWindow(QMainWindow):
         self.device_combo = QComboBox()
         self.device_combo.setEditable(True)
         self.device_combo.setMinimumWidth(180)
+        self.device_combo.currentTextChanged.connect(self._on_device_changed)
         top_bar.addWidget(self.device_combo)
 
         self.refresh_btn = QPushButton(self.loc.tr("refresh_devices"))
@@ -1820,7 +1821,7 @@ class CrystalDiskCloneWindow(QMainWindow):
         selftest_layout.addWidget(self.panel_run_short_btn)
 
         self.selftest_history_btn = QPushButton(self.loc.tr("selftest_history_btn"))
-        self.selftest_history_btn.setEnabled(False)
+        self.selftest_history_btn.setEnabled(True)
         self.selftest_history_btn.clicked.connect(self.open_selftest_history_dialog)
         selftest_layout.addWidget(self.selftest_history_btn)
 
@@ -2002,6 +2003,11 @@ class CrystalDiskCloneWindow(QMainWindow):
         self.statusBar().showMessage(self.loc.tr("status_cleared_csv"))
         self._refresh_rendered_view()
 
+    def _on_device_changed(self, _: str) -> None:
+        self.latest_selftest_data = {}
+        self.selftest_entries = []
+        self._update_selftest_panel()
+
     def _populate_devices(self) -> None:
         current = self.device_combo.currentText().strip()
         devices = detect_linux_block_devices()
@@ -2130,10 +2136,10 @@ class CrystalDiskCloneWindow(QMainWindow):
             return sudo_proc, None
         return sudo_proc, prompted
 
-    def fetch_selftest_log(self, dev: str | None = None, password: str | None = None) -> None:
+    def fetch_selftest_log(self, dev: str | None = None, password: str | None = None) -> bool:
         target_dev = (dev or self.device_combo.currentText()).strip()
         if not target_dev:
-            return
+            return False
 
         candidate_arg_sets: list[list[str]] = []
         detected_type = str(self.latest_data.get("device", {}).get("type", "")).strip()
@@ -2149,7 +2155,8 @@ class CrystalDiskCloneWindow(QMainWindow):
         for idx, args in enumerate(candidate_arg_sets):
             proc, active_pwd = self._run_elevated_smartctl(args, password=active_pwd)
             if proc is None:
-                return
+                self.statusBar().showMessage(self.loc.tr("status_auth_cancelled"))
+                return False
             combined = (proc.stdout + "\n" + proc.stderr).lower()
             needs_bridge_hint = (
                 "try an additional '-d" in combined
@@ -2162,18 +2169,18 @@ class CrystalDiskCloneWindow(QMainWindow):
                         self.latest_selftest_data = loaded
                         self._update_selftest_panel()
                         if proc.returncode == 0 or not needs_bridge_hint:
-                            return
+                            return True
                 except json.JSONDecodeError:
                     pass
             if idx == len(candidate_arg_sets) - 1 or not needs_bridge_hint:
                 break
+        return bool(self.latest_selftest_data)
 
     def _update_selftest_panel(self) -> None:
         entries, ref_local_str = parse_selftest_entries(
             self.latest_selftest_data, live_scan_data=self.latest_data
         )
         self.selftest_entries = entries
-        self.selftest_history_btn.setEnabled(bool(entries))
 
         if not entries:
             self.selftest_badge.setText(self.loc.tr("selftest_no_data"))
@@ -2203,7 +2210,16 @@ class CrystalDiskCloneWindow(QMainWindow):
             self.selftest_time_lbl.setText(latest.local_time_str)
 
     def open_selftest_history_dialog(self) -> None:
-        dev = self.device_combo.currentText().strip() or "--"
+        dev = self.device_combo.currentText().strip()
+        if not dev:
+            QMessageBox.warning(
+                self,
+                self.loc.tr("dlg_missing_dev_title"),
+                self.loc.tr("dlg_missing_dev_msg"),
+            )
+            return
+        if not self.fetch_selftest_log(dev=dev):
+            return
         dlg = SelfTestHistoryDialog(dev, self.selftest_entries, self.loc, parent=self)
         dlg.exec()
 
@@ -2250,7 +2266,6 @@ class CrystalDiskCloneWindow(QMainWindow):
                 self.statusBar().showMessage(
                     self.loc.tr("status_selftest_started", device=dev)
                 )
-                self.fetch_selftest_log(dev=dev, password=active_pwd)
         except OSError as exc:
             QMessageBox.critical(
                 self,
@@ -2265,9 +2280,7 @@ class CrystalDiskCloneWindow(QMainWindow):
 
     def _on_scan_finished(self, data: dict[str, Any]) -> None:
         self.latest_data = data
-        if not self.latest_selftest_data:
-            self.fetch_selftest_log(dev=self.device_combo.currentText().strip(), password=self.priv_manager.cached_password)
-        else:
+        if self.latest_selftest_data:
             self._update_selftest_panel()
         self._refresh_rendered_view()
         model = str(data.get("model_name", "--"))

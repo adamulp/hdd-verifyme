@@ -1,8 +1,8 @@
-# Linux SMART Drive Checker & Spec Comparator Configuration
+# Linux SMART Drive Checker & Spec Comparasion Configuration
 # Version 0.1
 
 [general]
-language = "en"
+language = "es"
 allow_tolerances = true
 table_zoom_percent = 100
 

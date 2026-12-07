@@ -1,4 +1,4 @@
-"""Modular TOML-based localization engine for Linux SMART Drive Checker & Spec Comparator.
+"""Modular TOML-based localization engine for Linux SMART Drive Checker & Spec Comparison Tool.
 
 Zero hardcoded translated strings:
 - `ENGLISH_STRINGS` serves solely as the canonical English base key/text registry.
@@ -28,11 +28,24 @@ except Exception:  # pragma: no cover
 
 # Canonical English baseline registry (keys + English base strings only; no hardcoded translations)
 ENGLISH_STRINGS: dict[str, str] = {
-    "app_title": "Linux SMART Drive Checker & Spec Comparator",
+    "app_title": "Linux SMART Drive Checker & Spec Comparison Tool",
     "target_device": "Target Device:",
     "refresh_devices": "Refresh Devices",
     "read_smart_data": "Read SMART Data",
     "run_short_selftest": "Run Short Self-Test",
+    "selftest_panel_title": "Self-Test",
+    "selftest_no_data": "NO SELF-TEST DATA",
+    "selftest_none_recorded": "No self-test recorded",
+    "selftest_passed": "Self-Test Passed",
+    "selftest_failed": "Self-Test Failed",
+    "selftest_history_btn": "Self-Test History",
+    "selftest_history_title": "SMART Self-Test History",
+    "selftest_history_subtitle": "Logged Self-Test Entries (Local Time)",
+    "selftest_col_num": "#",
+    "selftest_col_type": "Test Type",
+    "selftest_col_status": "Status",
+    "selftest_col_hours": "Lifetime (h)",
+    "selftest_col_local_time": "Local Time",
     "allow_tolerances": "Allow Verification Tolerances",
     "allow_tolerances_tooltip": (
         "Allow small expected verification deltas configured in drive_verifier.toml, "
