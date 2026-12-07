@@ -1859,58 +1859,119 @@ class CrystalDiskCloneWindow(QMainWindow):
             return
         self.start_scan(password=pwd)
 
-    def start_short_selftest(self) -> None:
-        dev = self.device_combo.currentText().strip()
-        if not dev:
-            return
-        base_args = ["smartctl", "-t", "short", dev]
-        try:
-            proc = subprocess.run(base_args, capture_output=True, text=True, timeout=10, check=False)
-            combined = (proc.stderr + "\n" + proc.stdout).lower()
-            if proc.returncode != 0 and (
+    @staticmethod
+    def _needs_privilege_elevation(proc: subprocess.CompletedProcess[str]) -> bool:
+        combined = (proc.stderr + "\n" + proc.stdout).lower()
+        return proc.returncode in (126, 127) or (
+            proc.returncode != 0
+            and (
                 "permission denied" in combined
                 or "operation not permitted" in combined
                 or "requires root" in combined
-            ):
-                elevated_done = False
-                if shutil.which("pkexec"):
-                    pk_proc = subprocess.run(
-                        ["pkexec", *base_args],
-                        capture_output=True,
-                        text=True,
-                        timeout=15,
-                        check=False,
-                    )
-                    if pk_proc.returncode not in (126, 127):
-                        proc = pk_proc
-                        elevated_done = True
+                or "no password was provided" in combined
+                or "not authorized" in combined
+                or "authentication failed" in combined
+            )
+        )
 
-                if not elevated_done:
-                    pwd = self.priv_manager.prompt_password(
-                        f"Starting a self-test on {dev} requires administrator privileges."
-                    )
-                    if pwd is None:
-                        return
-                    proc = subprocess.run(
-                        ["sudo", "-S", "-p", "", *base_args],
-                        input=f"{pwd}\n",
-                        capture_output=True,
-                        text=True,
-                        timeout=15,
-                        check=False,
-                    )
-                    if proc.returncode != 0 and "incorrect password" in (proc.stderr or "").lower():
-                        self.priv_manager.invalidate_password()
+    def _run_elevated_smartctl(
+        self, smartctl_args: list[str], password: str | None = None, timeout: int = 15
+    ) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+        cmd = ["smartctl", *smartctl_args]
+        if self.priv_manager.is_root():
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False), password
 
-            output = (proc.stdout or proc.stderr).strip()
+        pwd = password if password is not None else self.priv_manager.cached_password
+        if pwd:
+            proc = subprocess.run(
+                ["sudo", "-S", "-p", "", *cmd],
+                input=f"{pwd}\n",
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode != 0 and "incorrect password" in (proc.stderr or "").lower():
+                self.priv_manager.invalidate_password()
+                return proc, None
+            return proc, pwd
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        if not self._needs_privilege_elevation(proc):
+            return proc, None
+
+        if shutil.which("pkexec"):
+            pk_proc = subprocess.run(
+                ["pkexec", *cmd],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if pk_proc.returncode == 0 or not self._needs_privilege_elevation(pk_proc):
+                return pk_proc, None
+
+        prompted = self.priv_manager.prompt_password(
+            f"Running {' '.join(cmd)} requires administrator privileges."
+        )
+        if not prompted:
+            return None, None
+        sudo_proc = subprocess.run(
+            ["sudo", "-S", "-p", "", *cmd],
+            input=f"{prompted}\n",
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if sudo_proc.returncode != 0 and "incorrect password" in (sudo_proc.stderr or "").lower():
+            self.priv_manager.invalidate_password()
+            return sudo_proc, None
+        return sudo_proc, prompted
+
+    def start_short_selftest(self, password: str | None = None) -> None:
+        dev = self.device_combo.currentText().strip()
+        if not dev:
+            return
+
+        candidate_arg_sets: list[list[str]] = []
+        detected_type = str(self.latest_data.get("device", {}).get("type", "")).strip()
+        if detected_type and detected_type not in {"", "scsi", "nvme"}:
+            candidate_arg_sets.append(["-d", detected_type, "-t", "short", dev])
+        candidate_arg_sets.append(["-t", "short", dev])
+        for fallback_dev_type in ("sat", "ata"):
+            candidate = ["-d", fallback_dev_type, "-t", "short", dev]
+            if candidate not in candidate_arg_sets:
+                candidate_arg_sets.append(candidate)
+
+        try:
+            active_pwd = password
+            last_proc: subprocess.CompletedProcess[str] | None = None
+            for idx, args in enumerate(candidate_arg_sets):
+                proc, active_pwd = self._run_elevated_smartctl(args, password=active_pwd)
+                if proc is None:
+                    self.statusBar().showMessage(self.loc.tr("status_auth_cancelled"))
+                    return
+                last_proc = proc
+                combined = (proc.stdout + "\n" + proc.stderr).lower()
+                needs_bridge_hint = (
+                    "try an additional '-d" in combined
+                    or "probable ata device behind a sat layer" in combined
+                )
+                if proc.returncode == 0 or not needs_bridge_hint or idx == len(candidate_arg_sets) - 1:
+                    break
+
+            assert last_proc is not None
+            output = (last_proc.stdout or last_proc.stderr).strip()
             QMessageBox.information(
                 self,
                 self.loc.tr("dlg_selftest_title"),
                 output or self.loc.tr("dlg_selftest_sent", device=dev),
             )
-            self.statusBar().showMessage(
-                self.loc.tr("status_selftest_started", device=dev)
-            )
+            if last_proc.returncode == 0:
+                self.statusBar().showMessage(
+                    self.loc.tr("status_selftest_started", device=dev)
+                )
         except OSError as exc:
             QMessageBox.critical(
                 self,
