@@ -1,5 +1,6 @@
 # Localization file for 'es' (based on English keys)
 language = "es"
+display_name = "es"
 
 [strings]
 app_title = "Verificador de Discos SMART y Comparador de Especificaciones"

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import csv
 import json
-import locale
 import os
 import re
 import shutil
@@ -13,12 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-try:
-    import tomllib  # Python 3.11+
-except ModuleNotFoundError:  # pragma: no cover
-    tomllib = None  # type: ignore[assignment]
-
-from PySide6.QtCore import QEvent, QLocale, QObject, Qt, QThread, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -46,6 +40,15 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
     QWidget,
+)
+
+from drive_localization import (
+    ENGLISH_STRINGS,
+    LocalizationManager,
+    detect_platform_language,
+    load_toml_file,
+    normalize_lang_code,
+    toml_escape_str,
 )
 
 APP_VERSION = "0.1"
@@ -107,15 +110,14 @@ class FieldEvalResult:
 @dataclass
 class AppConfig:
     """Application settings persisted in drive_verifier.toml."""
-    language: str = "auto"  # "auto", "en", "es", or another locale code
+    language: str = "auto"  # "auto", "en", or any discovered <lang>.toml code
     allow_tolerances: bool = True
     table_zoom_percent: int = 100
     meta_tolerances: dict[str, FieldToleranceRule] = field(default_factory=dict)
     smart_tolerances: dict[str, FieldToleranceRule] = field(default_factory=dict)
 
 
-# Default verification tolerances for inspecting a newly received drive (unmounted / bench test)
-# against a seller's published CrystalDiskInfo / smartctl snapshot.
+# Fallback baseline rules used only if drive_verifier.toml is missing or omits a key
 DEFAULT_META_TOLERANCES: dict[str, FieldToleranceRule] = {
     "model": FieldToleranceRule("exact", reason="Exact hardware model string required."),
     "serial_number": FieldToleranceRule("exact", reason="Exact unit serial number required."),
@@ -142,7 +144,6 @@ DEFAULT_META_TOLERANCES: dict[str, FieldToleranceRule] = {
 }
 
 DEFAULT_SMART_TOLERANCES: dict[str, FieldToleranceRule] = {
-    # Strict zero-tolerance defect & media-integrity attributes (any increase = DIFF / ALERT)
     "05": FieldToleranceRule("exact", reason="Reallocated Sectors Count must not increase."),
     "0A": FieldToleranceRule("exact", reason="Spin Retry Count must not increase."),
     "B7": FieldToleranceRule("exact", reason="SATA Downshift / Runtime Bad Block must not increase."),
@@ -153,8 +154,6 @@ DEFAULT_SMART_TOLERANCES: dict[str, FieldToleranceRule] = {
     "C5": FieldToleranceRule("exact", reason="Current Pending Sector Count must not increase."),
     "C6": FieldToleranceRule("exact", reason="Offline Uncorrectable Sector Count must not increase."),
     "C7": FieldToleranceRule("exact", reason="UltraDMA CRC Error Count must not increase."),
-
-    # Power & mechanical cycle counters (match metadata tolerances)
     "04": FieldToleranceRule(
         "delta", min_delta=0, max_delta=5, norm_tol=2,
         reason="Start/Stop Count increments by +1 per spin-up during verification.",
@@ -175,8 +174,6 @@ DEFAULT_SMART_TOLERANCES: dict[str, FieldToleranceRule] = {
         "delta", min_delta=0, max_delta=24, norm_tol=2,
         reason="Head Flying Hours (low 24 bits on Seagate) increases alongside Power-On Hours.",
     ),
-
-    # Host I/O counters (SMART read queries & short self-test can nudge counters slightly)
     "F1": FieldToleranceRule(
         "delta", min_delta=0, max_delta=500_000, rel_tol=0.01, norm_tol=2,
         reason="Total Host Writes allows tiny variance if seller wiped/verified before shipping.",
@@ -185,8 +182,6 @@ DEFAULT_SMART_TOLERANCES: dict[str, FieldToleranceRule] = {
         "delta", min_delta=0, max_delta=5_000_000, rel_tol=0.01, norm_tol=2,
         reason="Total Host Reads allows small read activity from kernel partition probe / short self-test.",
     ),
-
-    # Vendor-packed / live environmental / continuous mechanical telemetry
     "01": FieldToleranceRule(
         "ignore",
         reason="Raw Read Error Rate is a vendor-specific rolling/packed metric (especially on Seagate).",
@@ -213,425 +208,11 @@ DEFAULT_SMART_TOLERANCES: dict[str, FieldToleranceRule] = {
     ),
 }
 
-# English is the authoritative baseline dictionary for all UI strings and translation keys.
-ENGLISH_STRINGS: dict[str, str] = {
-    "app_title": "Linux SMART Drive Checker & Spec Comparator",
-    "target_device": "Target Device:",
-    "refresh_devices": "Refresh Devices",
-    "read_smart_data": "Read SMART Data",
-    "run_short_selftest": "Run Short Self-Test",
-    "allow_tolerances": "Allow Verification Tolerances",
-    "allow_tolerances_tooltip": (
-        "Allow small expected verification deltas configured in drive_verifier.toml, "
-        "and ignore room temperature & vendor-packed telemetry."
-    ),
-    "settings_btn": "Settings...",
-    "export_csv": "Export Comparison CSV...",
-    "no_csv_pill": "NO CSV",
-    "csv_loaded_pill": "CSV LOADED",
-    "drop_banner_prompt": (
-        "Drag & drop published specs CSV anywhere on this window (e.g. seller_published_specs.csv) or click Browse..."
-    ),
-    "drop_banner_loaded": "Loaded {meta_count} metadata fields and {attr_count} SMART attributes for comparison.",
-    "browse_csv": "Browse CSV...",
-    "clear_csv": "Clear CSV",
-    "legend_title": "Granular Comparison Legend:",
-    "legend_match": "Exact Match",
-    "legend_within_tol": "Within Tolerance",
-    "legend_diff": "Differs from Published",
-    "legend_unpub": "Not Published in CSV",
-    "legend_crit": "SMART Critical / Alert",
-    "health_status_label": "Health Status",
-    "health_good": "GOOD",
-    "health_caution": "CAUTION",
-    "health_bad": "BAD",
-    "health_unknown": "UNKNOWN",
-    "temperature_label": "Temperature",
-    "drive_info_group": "Drive Identity & Counters (Live vs. Published CSV)",
-    "field_model": "Model",
-    "field_serial_number": "Serial Number",
-    "field_firmware": "Firmware",
-    "field_capacity": "Capacity",
-    "field_interface": "Interface / Protocol",
-    "field_rotation_rate": "Rotation Rate",
-    "field_power_on_count": "Power-On Count",
-    "field_power_on_hours": "Power-On Hours",
-    "compare_prompt_initial": "Load a published CSV and scan a drive to see granular field-by-field differences.",
-    "compare_prompt_pending_scan": "Published CSV loaded. Click 'Read SMART Data' to scan your drive and compare.",
-    "compare_prompt_cleared": "Published CSV cleared. Drag & drop a CSV file to compare.",
-    "compare_summary_template": (
-        "Comparison Summary [Tolerances: {tol_state} | Zoom: {zoom}%]: "
-        "{match} Exact Match | {tol} Within Tolerance | {diff} Differ | "
-        "{unpub} Not Published in CSV | {csv_only} CSV-only attributes"
-    ),
-    "tol_on": "ON",
-    "tol_off": "OFF (Strict)",
-    "smart_table_group": "SMART Attributes (Granular Cross-Tool Comparison by Hex ID — Ctrl+Wheel to Zoom)",
-    "col_id": "ID",
-    "col_live_name": "Attribute Name (smartctl)",
-    "col_pub_name": "Published Name (CSV)",
-    "col_current": "Current",
-    "col_worst": "Worst",
-    "col_thresh": "Thresh",
-    "col_live_raw": "Raw Value (Live)",
-    "col_pub_raw": "Published Raw (CSV)",
-    "col_status": "Comparison Status",
-    "status_ready": "Ready — drag & drop a CSV file anywhere onto the window",
-    "status_loaded_csv": "Loaded published specs: {filename}",
-    "status_cleared_csv": "Published CSV cleared",
-    "status_scanning": "Scanning {device}...",
-    "status_auth_cancelled": "Authentication cancelled",
-    "status_selftest_started": "Short self-test started on {device}. Re-scan in ~1-2 minutes.",
-    "status_scan_failed": "Scan failed",
-    "status_loaded_smart": "Loaded SMART data for {model} ({serial})",
-    "status_exported": "Exported comparison report to {path}",
-    "status_zoom": "SMART table zoom: {zoom}%",
-    "dlg_select_csv": "Select Published Drive Specs CSV",
-    "dlg_csv_error_title": "CSV Load Error",
-    "dlg_csv_error_msg": "Failed to parse CSV:\n{error}",
-    "dlg_missing_dev_title": "Missing Device",
-    "dlg_missing_dev_msg": "Please enter or select a device path.",
-    "dlg_auth_title": "Authentication Required",
-    "dlg_auth_prompt": "{reason}\n\nEnter your sudo password:",
-    "dlg_selftest_title": "Short Self-Test",
-    "dlg_selftest_sent": "Sent short self-test command to {device}.",
-    "dlg_error_title": "Error",
-    "dlg_scan_error_title": "SMART Scan Error",
-    "dlg_nothing_export_title": "Nothing to Export",
-    "dlg_nothing_export_msg": "Scan a drive or load a published CSV before exporting.",
-    "dlg_export_title": "Export SMART Comparison CSV",
-    "dlg_export_error_title": "Export Error",
-    "dlg_export_error_msg": "Failed to write CSV:\n{error}",
-    "dlg_export_done_title": "Export Complete",
-    "dlg_export_done_msg": "Saved {count} comparison rows to:\n{path}",
-    "settings_title": "Settings — Tolerances & Localization",
-    "tab_tolerances": "Verification Tolerances",
-    "tab_localization": "Localization",
-    "tol_meta_group": "Drive Metadata Tolerances (drive_verifier.toml)",
-    "tol_smart_group": "SMART Attribute Tolerances (drive_verifier.toml)",
-    "tol_reset_defaults": "Reset Tolerances to Defaults",
-    "tol_col_key": "Key / ID",
-    "tol_col_mode": "Mode",
-    "tol_col_min": "Min Delta",
-    "tol_col_max": "Max Delta",
-    "tol_col_rel": "Rel Tol",
-    "tol_col_norm": "Norm Tol",
-    "tol_col_reason": "Notes / Reason",
-    "loc_active_lang_label": "Active Interface Language:",
-    "loc_detected_os_label": "Detected OS Locale: {os_locale}",
-    "loc_lang_auto": "Auto-detect from OS ({resolved})",
-    "loc_edit_file_label": "Editing Localization File:",
-    "loc_new_lang_btn": "New Locale File...",
-    "loc_save_lang_btn": "Save Locale File",
-    "loc_col_key": "Translation Key",
-    "loc_col_english": "English Base Text (Reference)",
-    "loc_col_translated": "Translated Text",
-    "loc_new_lang_title": "Create Localization File",
-    "loc_new_lang_prompt": "Enter ISO language code (e.g., es, fr, de, pt):",
-    "loc_saved_msg": "Saved localization file:\n{path}",
-    "settings_saved_msg": "Saved tolerances and configuration to:\n{path}",
-}
-
-DEFAULT_SPANISH_STRINGS: dict[str, str] = {
-    "app_title": "Verificador de Discos SMART y Comparador de Especificaciones",
-    "target_device": "Dispositivo de destino:",
-    "refresh_devices": "Actualizar dispositivos",
-    "read_smart_data": "Leer datos SMART",
-    "run_short_selftest": "Ejecutar autoprueba corta",
-    "allow_tolerances": "Permitir tolerancias de verificación",
-    "allow_tolerances_tooltip": (
-        "Permite pequeñas diferencias esperadas configuradas en drive_verifier.toml "
-        "e ignora la temperatura ambiente y telemetría empaquetada del fabricante."
-    ),
-    "settings_btn": "Configuración...",
-    "export_csv": "Exportar CSV de comparación...",
-    "no_csv_pill": "SIN CSV",
-    "csv_loaded_pill": "CSV CARGADO",
-    "drop_banner_prompt": (
-        "Arrastra y suelta el CSV de especificaciones publicadas aquí (ej. seller_published_specs.csv) o haz clic en Examinar..."
-    ),
-    "drop_banner_loaded": "Se cargaron {meta_count} campos de metadatos y {attr_count} atributos SMART para comparar.",
-    "browse_csv": "Examinar CSV...",
-    "clear_csv": "Limpiar CSV",
-    "legend_title": "Leyenda de comparación granular:",
-    "legend_match": "Coincidencia exacta",
-    "legend_within_tol": "Dentro de tolerancia",
-    "legend_diff": "Difiere de lo publicado",
-    "legend_unpub": "No publicado en CSV",
-    "legend_crit": "SMART Crítico / Alerta",
-    "health_status_label": "Estado de salud",
-    "health_good": "BUENO",
-    "health_caution": "PRECAUCIÓN",
-    "health_bad": "MALO",
-    "health_unknown": "DESCONOCIDO",
-    "temperature_label": "Temperatura",
-    "drive_info_group": "Identidad y contadores del disco (En vivo vs. CSV publicado)",
-    "field_model": "Modelo",
-    "field_serial_number": "Número de serie",
-    "field_firmware": "Firmware",
-    "field_capacity": "Capacidad",
-    "field_interface": "Interfaz / Protocolo",
-    "field_rotation_rate": "Velocidad de rotación",
-    "field_power_on_count": "N.º de encendidos",
-    "field_power_on_hours": "Horas de encendido",
-    "compare_prompt_initial": "Carga un CSV publicado y escanea un disco para ver diferencias campo por campo.",
-    "compare_prompt_pending_scan": "CSV publicado cargado. Haz clic en 'Leer datos SMART' para escanear y comparar.",
-    "compare_prompt_cleared": "CSV publicado eliminado. Arrastra y suelta un archivo CSV para comparar.",
-    "compare_summary_template": (
-        "Resumen de comparación [Tolerancias: {tol_state} | Zoom: {zoom}%]: "
-        "{match} Coincidencia exacta | {tol} Dentro de tolerancia | {diff} Difieren | "
-        "{unpub} No publicados en CSV | {csv_only} Solo en CSV"
-    ),
-    "tol_on": "ACTIVADAS",
-    "tol_off": "DESACTIVADAS (Estricto)",
-    "smart_table_group": "Atributos SMART (Comparación granular por ID Hex — Ctrl+Rueda para hacer zoom)",
-    "col_id": "ID",
-    "col_live_name": "Nombre del atributo (smartctl)",
-    "col_pub_name": "Nombre publicado (CSV)",
-    "col_current": "Actual",
-    "col_worst": "Peor",
-    "col_thresh": "Umbral",
-    "col_live_raw": "Valor crudo (En vivo)",
-    "col_pub_raw": "Valor crudo publicado (CSV)",
-    "col_status": "Estado de comparación",
-    "status_ready": "Listo — arrastra y suelta un archivo CSV en cualquier parte de la ventana",
-    "status_loaded_csv": "Especificaciones publicadas cargadas: {filename}",
-    "status_cleared_csv": "CSV publicado eliminado",
-    "status_scanning": "Escaneando {device}...",
-    "status_auth_cancelled": "Autenticación cancelada",
-    "status_selftest_started": "Autoprueba corta iniciada en {device}. Vuelve a escanear en ~1-2 minutos.",
-    "status_scan_failed": "Error en el escaneo",
-    "status_loaded_smart": "Datos SMART cargados para {model} ({serial})",
-    "status_exported": "Informe de comparación exportado a {path}",
-    "status_zoom": "Zoom de tabla SMART: {zoom}%",
-    "dlg_select_csv": "Seleccionar CSV de especificaciones publicadas",
-    "dlg_csv_error_title": "Error al cargar CSV",
-    "dlg_csv_error_msg": "No se pudo analizar el CSV:\n{error}",
-    "dlg_missing_dev_title": "Falta el dispositivo",
-    "dlg_missing_dev_msg": "Ingresa o selecciona una ruta de dispositivo.",
-    "dlg_auth_title": "Autenticación requerida",
-    "dlg_auth_prompt": "{reason}\n\nIngresa tu contraseña de sudo:",
-    "dlg_selftest_title": "Autoprueba corta",
-    "dlg_selftest_sent": "Comando de autoprueba corta enviado a {device}.",
-    "dlg_error_title": "Error",
-    "dlg_scan_error_title": "Error de escaneo SMART",
-    "dlg_nothing_export_title": "Nada que exportar",
-    "dlg_nothing_export_msg": "Escanea un disco o carga un CSV publicado antes de exportar.",
-    "dlg_export_title": "Exportar CSV de comparación SMART",
-    "dlg_export_error_title": "Error de exportación",
-    "dlg_export_error_msg": "No se pudo escribir el archivo CSV:\n{error}",
-    "dlg_export_done_title": "Exportación completa",
-    "dlg_export_done_msg": "Se guardaron {count} filas de comparación en:\n{path}",
-    "settings_title": "Configuración — Tolerancias e Idioma",
-    "tab_tolerances": "Tolerancias de verificación",
-    "tab_localization": "Localización / Idioma",
-    "tol_meta_group": "Tolerancias de metadatos del disco (drive_verifier.toml)",
-    "tol_smart_group": "Tolerancias de atributos SMART (drive_verifier.toml)",
-    "tol_reset_defaults": "Restaurar tolerancias predeterminadas",
-    "tol_col_key": "Clave / ID",
-    "tol_col_mode": "Modo",
-    "tol_col_min": "Delta mín.",
-    "tol_col_max": "Delta máx.",
-    "tol_col_rel": "Tol. rel.",
-    "tol_col_norm": "Tol. norm.",
-    "tol_col_reason": "Notas / Motivo",
-    "loc_active_lang_label": "Idioma activo de la interfaz:",
-    "loc_detected_os_label": "Idioma detectado del sistema: {os_locale}",
-    "loc_lang_auto": "Detectar automáticamente del sistema ({resolved})",
-    "loc_edit_file_label": "Editando archivo de idioma:",
-    "loc_new_lang_btn": "Nuevo archivo de idioma...",
-    "loc_save_lang_btn": "Guardar archivo de idioma",
-    "loc_col_key": "Clave de traducción",
-    "loc_col_english": "Texto base en inglés (Referencia)",
-    "loc_col_translated": "Texto traducido",
-    "loc_new_lang_title": "Crear archivo de localización",
-    "loc_new_lang_prompt": "Ingresa el código ISO del idioma (ej. es, fr, de, pt):",
-    "loc_saved_msg": "Archivo de localización guardado:\n{path}",
-    "settings_saved_msg": "Tolerancias y configuración guardadas en:\n{path}",
-}
-
-
-def detect_platform_language(supported: set[str] | None = None) -> str:
-    """Detect the platform's primary ISO 639-1 language code (defaults to 'en')."""
-    allowed = supported if supported is not None else {"en", "es"}
-    candidates: list[str] = []
-
-    for env_var in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
-        val = os.environ.get(env_var, "").strip()
-        if val:
-            for item in val.split(":"):
-                if item and item.upper() not in ("C", "POSIX"):
-                    candidates.append(item)
-
-    try:
-        qloc_name = QLocale.system().name()
-        if qloc_name:
-            candidates.append(qloc_name)
-    except Exception:
-        pass
-
-    try:
-        loc_lang, _ = locale.getlocale()
-        if loc_lang:
-            candidates.append(loc_lang)
-    except Exception:
-        pass
-
-    for raw in candidates:
-        base = re.split(r"[_\-.@]", raw.strip().lower())[0]
-        if base in allowed:
-            return base
-    return "en"
-
-
-def _toml_escape_str(value: str) -> str:
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
-    return f'"{escaped}"'
-
 
 def _format_toml_number(val: float | int) -> str:
     if isinstance(val, int) or (isinstance(val, float) and val.is_integer()):
         return str(int(val))
     return f"{val:.6g}"
-
-
-def _parse_toml_simple_fallback(text: str) -> dict[str, Any]:
-    """Minimal fallback parser for flat/nested [section] and [section.sub] TOML files if tomllib is absent."""
-    root: dict[str, Any] = {}
-    current: dict[str, Any] = root
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            sec_path = [p.strip().strip('"').strip("'") for p in line[1:-1].split(".")]
-            current = root
-            for part in sec_path:
-                current = current.setdefault(part, {})
-            continue
-        if "=" in line:
-            k, v = line.split("=", 1)
-            key = k.strip().strip('"').strip("'")
-            val_str = v.strip()
-            if val_str.startswith('"') and val_str.endswith('"'):
-                current[key] = bytes(val_str[1:-1], "utf-8").decode("unicode_escape")
-            elif val_str.lower() in ("true", "false"):
-                current[key] = val_str.lower() == "true"
-            else:
-                try:
-                    current[key] = int(val_str)
-                except ValueError:
-                    try:
-                        current[key] = float(val_str)
-                    except ValueError:
-                        current[key] = val_str
-    return root
-
-
-def load_toml_file(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    raw_bytes = path.read_bytes()
-    if tomllib is not None:
-        return tomllib.loads(raw_bytes.decode("utf-8"))
-    return _parse_toml_simple_fallback(raw_bytes.decode("utf-8"))
-
-
-class LocalizationManager:
-    """Manages external localization files (English base + external translated TOML files)."""
-
-    def __init__(self, locale_dir: Path = DEFAULT_LOCALE_DIR) -> None:
-        self.locale_dir = Path(locale_dir)
-        self.active_lang: str = "en"
-        self.translations: dict[str, str] = {}
-        self.ensure_default_locale_files()
-
-    def ensure_default_locale_files(self) -> None:
-        """Create locales/ directory and seed default es.toml if not yet present."""
-        try:
-            self.locale_dir.mkdir(parents=True, exist_ok=True)
-            es_path = self.locale_dir / "es.toml"
-            if not es_path.exists():
-                self.save_locale_file("es", DEFAULT_SPANISH_STRINGS)
-        except OSError:
-            pass
-
-    def available_languages(self) -> list[str]:
-        langs = {"en", "es"}
-        if self.locale_dir.exists():
-            for p in self.locale_dir.glob("*.toml"):
-                code = p.stem.strip().lower()
-                if code:
-                    langs.add(code)
-        ordered = ["en", "es"] + sorted(l for l in langs if l not in {"en", "es"})
-        return ordered
-
-    def locale_file_path(self, lang_code: str) -> Path:
-        clean = re.sub(r"[^a-zA-Z0-9_-]", "", lang_code.strip().lower()) or "es"
-        return self.locale_dir / f"{clean}.toml"
-
-    def load_locale_dict(self, lang_code: str) -> dict[str, str]:
-        code = lang_code.strip().lower()
-        if code == "en":
-            return dict(ENGLISH_STRINGS)
-        path = self.locale_file_path(code)
-        data = load_toml_file(path)
-        section = data.get("strings", data) if isinstance(data, dict) else {}
-        result: dict[str, str] = {}
-        if isinstance(section, dict):
-            for k, v in section.items():
-                if isinstance(v, str):
-                    result[str(k)] = v
-        if not result and code == "es":
-            return dict(DEFAULT_SPANISH_STRINGS)
-        return result
-
-    def save_locale_file(self, lang_code: str, mapping: dict[str, str]) -> Path:
-        code = re.sub(r"[^a-zA-Z0-9_-]", "", lang_code.strip().lower()) or "es"
-        self.locale_dir.mkdir(parents=True, exist_ok=True)
-        out_path = self.locale_file_path(code)
-        lines = [
-            f"# Localization file for '{code}' (based on English keys)",
-            f'language = {_toml_escape_str(code)}',
-            "",
-            "[strings]",
-        ]
-        # Write keys ordered by ENGLISH_STRINGS first, then any custom keys
-        ordered_keys = list(ENGLISH_STRINGS.keys()) + [
-            k for k in mapping.keys() if k not in ENGLISH_STRINGS
-        ]
-        for key in ordered_keys:
-            val = mapping.get(key, ENGLISH_STRINGS.get(key, ""))
-            lines.append(f"{key} = {_toml_escape_str(val)}")
-        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return out_path
-
-    def set_language(self, lang_preference: str) -> str:
-        avail = set(self.available_languages())
-        if lang_preference == "auto" or not lang_preference:
-            resolved = detect_platform_language(avail)
-        else:
-            resolved = lang_preference.strip().lower()
-            if resolved not in avail and not self.locale_file_path(resolved).exists():
-                resolved = "en"
-        self.active_lang = resolved
-        self.translations = self.load_locale_dict(resolved) if resolved != "en" else {}
-        return resolved
-
-    def tr(self, key: str, **kwargs: Any) -> str:
-        template = self.translations.get(key) or ENGLISH_STRINGS.get(key, key)
-        if kwargs:
-            try:
-                return template.format(**kwargs)
-            except (KeyError, ValueError):
-                return template
-        return template
 
 
 def _rule_from_toml_dict(raw: dict[str, Any], fallback: FieldToleranceRule | None = None) -> FieldToleranceRule:
@@ -670,7 +251,7 @@ def save_app_config(config: AppConfig, config_path: Path = DEFAULT_CONFIG_PATH) 
         f"# Version {APP_VERSION}",
         "",
         "[general]",
-        f"language = {_toml_escape_str(config.language)}",
+        f"language = {toml_escape_str(config.language)}",
         f"allow_tolerances = {'true' if config.allow_tolerances else 'false'}",
         f"table_zoom_percent = {int(config.table_zoom_percent)}",
         "",
@@ -680,12 +261,12 @@ def save_app_config(config: AppConfig, config_path: Path = DEFAULT_CONFIG_PATH) 
         lines.extend(
             [
                 f"[meta_tolerances.{key}]",
-                f"mode = {_toml_escape_str(rule.mode)}",
+                f"mode = {toml_escape_str(rule.mode)}",
                 f"min_delta = {_format_toml_number(rule.min_delta)}",
                 f"max_delta = {_format_toml_number(rule.max_delta)}",
                 f"rel_tol = {_format_toml_number(rule.rel_tol)}",
                 f"norm_tol = {int(rule.norm_tol)}",
-                f"reason = {_toml_escape_str(rule.reason)}",
+                f"reason = {toml_escape_str(rule.reason)}",
                 "",
             ]
         )
@@ -695,12 +276,12 @@ def save_app_config(config: AppConfig, config_path: Path = DEFAULT_CONFIG_PATH) 
         lines.extend(
             [
                 f'[smart_tolerances."{clean_id}"]',
-                f"mode = {_toml_escape_str(rule.mode)}",
+                f"mode = {toml_escape_str(rule.mode)}",
                 f"min_delta = {_format_toml_number(rule.min_delta)}",
                 f"max_delta = {_format_toml_number(rule.max_delta)}",
                 f"rel_tol = {_format_toml_number(rule.rel_tol)}",
                 f"norm_tol = {int(rule.norm_tol)}",
-                f"reason = {_toml_escape_str(rule.reason)}",
+                f"reason = {toml_escape_str(rule.reason)}",
                 "",
             ]
         )
@@ -761,7 +342,6 @@ def create_disk_icon(char: str = APP_ICON_CHAR, size: int = 64) -> QIcon:
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-    # Subtle rounded slate badge behind the UTF-8 disk glyph so it stays legible on dark/light panels
     painter.setBrush(QColor("#1e293b"))
     painter.setPen(QColor("#38bdf8"))
     painter.drawRoundedRect(2, 2, size - 4, size - 4, 12, 12)
@@ -1519,7 +1099,7 @@ class CsvDropBanner(QFrame):
 
 
 class SettingsDialog(QDialog):
-    """Tabbed Settings dialog for editing TOML tolerances and creating/editing localization files."""
+    """Tabbed Settings dialog for editing TOML tolerances and creating/editing any localization file."""
 
     settings_applied = Signal()
 
@@ -1534,7 +1114,8 @@ class SettingsDialog(QDialog):
         self.config = config
         self.config_path = config_path
         self.loc = loc
-        self._editing_lang_code = "es"
+        non_en = [c for c in self.loc.available_languages() if c != "en"]
+        self._editing_lang_code = non_en[0] if non_en else ""
 
         self.setWindowTitle(f"{APP_ICON_CHAR} {self.loc.tr('settings_title')} (v{APP_VERSION})")
         self.resize(960, 680)
@@ -1569,7 +1150,7 @@ class SettingsDialog(QDialog):
 
         self.tabs.addTab(tol_tab, self.loc.tr("tab_tolerances"))
 
-        # Tab 2: Localization Editor & Creator
+        # Tab 2: Generic Localization Editor & Creator
         loc_tab = QWidget()
         loc_layout = QVBoxLayout(loc_tab)
 
@@ -1616,12 +1197,15 @@ class SettingsDialog(QDialog):
         loc_layout.addWidget(self.loc_table, stretch=1)
 
         if self.edit_file_combo.count() > 0:
-            self._load_locale_into_table(self.edit_file_combo.currentData() or "es")
+            self._load_locale_into_table(str(self.edit_file_combo.currentData() or ""))
+        else:
+            if hasattr(self, "save_lang_btn") and self.save_lang_btn is not None:
+                self.save_lang_btn.setEnabled(False)
+            self._load_locale_into_table("en")
 
         self.tabs.addTab(loc_tab, self.loc.tr("tab_localization"))
         layout.addWidget(self.tabs)
 
-        # Dialog Save / Apply / Cancel buttons
         btn_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Apply
@@ -1741,8 +1325,7 @@ class SettingsDialog(QDialog):
             self.loc.tr("loc_lang_auto", resolved=resolved_os), "auto"
         )
         for code in self.loc.available_languages():
-            label = "English (en)" if code == "en" else ("Español (es)" if code == "es" else code)
-            self.active_lang_combo.addItem(label, code)
+            self.active_lang_combo.addItem(self.loc.locale_display_name(code), code)
 
         idx = self.active_lang_combo.findData(current_pref)
         if idx >= 0:
@@ -1753,14 +1336,18 @@ class SettingsDialog(QDialog):
         self.edit_file_combo.blockSignals(True)
         self.edit_file_combo.clear()
         editable_codes = [c for c in self.loc.available_languages() if c != "en"]
-        if not editable_codes:
-            editable_codes = ["es"]
         for code in editable_codes:
             path = self.loc.locale_file_path(code)
-            self.edit_file_combo.addItem(f"{code} ({path.name})", code)
-        idx = self.edit_file_combo.findData(prev_code)
-        if idx >= 0:
-            self.edit_file_combo.setCurrentIndex(idx)
+            self.edit_file_combo.addItem(f"{self.loc.locale_display_name(code)} — {path.name}", code)
+        has_save_btn = hasattr(self, "save_lang_btn") and self.save_lang_btn is not None
+        if editable_codes:
+            idx = self.edit_file_combo.findData(prev_code)
+            self.edit_file_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            if has_save_btn:
+                self.save_lang_btn.setEnabled(True)
+        else:
+            if has_save_btn:
+                self.save_lang_btn.setEnabled(False)
         self.edit_file_combo.blockSignals(False)
 
     def _on_edit_file_changed(self, _: str) -> None:
@@ -1770,7 +1357,8 @@ class SettingsDialog(QDialog):
 
     def _load_locale_into_table(self, lang_code: str) -> None:
         self._editing_lang_code = lang_code
-        translated_map = self.loc.load_locale_dict(lang_code)
+        translated_map = self.loc.load_locale_dict(lang_code) if lang_code and lang_code != "en" else {}
+        is_editable = bool(lang_code and lang_code != "en")
         self.loc_table.setRowCount(len(ENGLISH_STRINGS))
         for row_idx, (key, en_text) in enumerate(ENGLISH_STRINGS.items()):
             k_item = QTableWidgetItem(key)
@@ -1783,6 +1371,8 @@ class SettingsDialog(QDialog):
 
             tr_text = translated_map.get(key, en_text)
             tr_item = QTableWidgetItem(tr_text)
+            if not is_editable:
+                tr_item.setFlags(tr_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.loc_table.setItem(row_idx, 2, tr_item)
 
     def _collect_locale_table_dict(self) -> dict[str, str]:
@@ -1803,10 +1393,10 @@ class SettingsDialog(QDialog):
         )
         if not ok or not code.strip():
             return
-        clean_code = re.sub(r"[^a-zA-Z0-9_-]", "", code.strip().lower())
+        clean_code = normalize_lang_code(code)
         if not clean_code or clean_code == "en":
             return
-        # Always base new localization files off English strings
+        # Always scaffold new localization files directly off English base keys/strings
         saved_path = self.loc.save_locale_file(clean_code, dict(ENGLISH_STRINGS))
         self._populate_edit_file_combo()
         idx = self.edit_file_combo.findData(clean_code)
@@ -1821,7 +1411,9 @@ class SettingsDialog(QDialog):
         )
 
     def _save_current_locale_file(self) -> None:
-        code = str(self.edit_file_combo.currentData() or self._editing_lang_code or "es")
+        code = str(self.edit_file_combo.currentData() or self._editing_lang_code or "")
+        if not code or code == "en":
+            return
         mapping = self._collect_locale_table_dict()
         saved_path = self.loc.save_locale_file(code, mapping)
         if self.loc.active_lang == code:
@@ -1839,9 +1431,8 @@ class SettingsDialog(QDialog):
         selected_lang = str(self.active_lang_combo.currentData() or "auto")
         self.config.language = selected_lang
 
-        # Also persist current translation table edits to the active edited locale file
-        edit_code = str(self.edit_file_combo.currentData() or self._editing_lang_code or "es")
-        if edit_code != "en":
+        edit_code = str(self.edit_file_combo.currentData() or self._editing_lang_code or "")
+        if edit_code and edit_code != "en":
             self.loc.save_locale_file(edit_code, self._collect_locale_table_dict())
 
         save_app_config(self.config, self.config_path)
@@ -1873,7 +1464,7 @@ class CrystalDiskCloneWindow(QMainWindow):
         super().__init__()
         self.config_path = Path(config_path)
         self.config = load_or_create_app_config(self.config_path)
-        self.loc = LocalizationManager(locale_dir)
+        self.loc = LocalizationManager(locale_dir, fallback_search_dir=self.config_path.parent)
         self.loc.set_language(self.config.language)
 
         self.setWindowIcon(create_disk_icon(APP_ICON_CHAR))
@@ -1903,7 +1494,6 @@ class CrystalDiskCloneWindow(QMainWindow):
         main_layout = QVBoxLayout(root)
         main_layout.setSpacing(10)
 
-        # Top device, scan, settings, and export controls
         top_bar = QHBoxLayout()
         self.target_dev_lbl = QLabel(self.loc.tr("target_device"))
         top_bar.addWidget(self.target_dev_lbl)
@@ -1945,7 +1535,6 @@ class CrystalDiskCloneWindow(QMainWindow):
 
         main_layout.addLayout(top_bar)
 
-        # Drag-and-drop CSV bar + color legend
         self.drop_banner = CsvDropBanner(self.loc)
         self.drop_banner.file_dropped.connect(self.load_csv_file)
         self.drop_banner.browse_btn.clicked.connect(self._browse_csv)
@@ -1976,7 +1565,6 @@ class CrystalDiskCloneWindow(QMainWindow):
         legend_bar.addStretch()
         main_layout.addLayout(legend_bar)
 
-        # Summary header (Health badge, Temp, Drive Info)
         summary_layout = QHBoxLayout()
         summary_layout.setSpacing(10)
 
@@ -2008,7 +1596,6 @@ class CrystalDiskCloneWindow(QMainWindow):
 
         summary_layout.addWidget(status_frame)
 
-        # Drive metadata panel with granular styling per field
         self.info_group = QGroupBox(self.loc.tr("drive_info_group"))
         info_grid = QGridLayout(self.info_group)
 
@@ -2049,7 +1636,6 @@ class CrystalDiskCloneWindow(QMainWindow):
         summary_layout.addWidget(self.info_group, stretch=1)
         main_layout.addLayout(summary_layout)
 
-        # Comparison summary banner
         self.compare_summary_label = QLabel(self.loc.tr("compare_prompt_initial"))
         self.compare_summary_label.setWordWrap(True)
         self.compare_summary_label.setStyleSheet(
@@ -2058,7 +1644,6 @@ class CrystalDiskCloneWindow(QMainWindow):
         )
         main_layout.addWidget(self.compare_summary_label)
 
-        # Zoomable SMART Attributes Table
         self.attr_group = QGroupBox(self.loc.tr("smart_table_group"))
         attr_layout = QVBoxLayout(self.attr_group)
 

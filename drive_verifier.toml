@@ -2,7 +2,7 @@
 # Version 0.1
 
 [general]
-language = "es"
+language = "en"
 allow_tolerances = true
 table_zoom_percent = 100
 
