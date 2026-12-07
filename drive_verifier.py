@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -56,6 +57,147 @@ APP_ICON_CHAR = "🖴"  # UTF-8 Hard Disk character (U+1F5B4)
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = APP_DIR / "drive_verifier.toml"
 DEFAULT_LOCALE_DIR = APP_DIR / "locales"
+
+
+@dataclass
+class SelfTestEntry:
+    test_type: str
+    status_text: str
+    passed: bool | None
+    lifetime_hours: int | None
+    local_time_str: str
+
+
+def _parse_reference_local_dt(payload: dict[str, Any]) -> datetime:
+    local_time = payload.get("local_time", {})
+    if isinstance(local_time, dict):
+        time_t = local_time.get("time_t")
+        if isinstance(time_t, (int, float)) and time_t > 0:
+            return datetime.fromtimestamp(float(time_t)).astimezone()
+    return datetime.now().astimezone()
+
+
+def parse_selftest_entries(
+    selftest_payload: dict[str, Any],
+    live_scan_data: dict[str, Any] | None = None,
+) -> tuple[list[SelfTestEntry], str]:
+    """Parse smartctl --json -l selftest output and format entry timestamps in local time."""
+    ref_dt = _parse_reference_local_dt(selftest_payload)
+    ref_local_display = ref_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    live_poh: int | None = None
+    if isinstance(live_scan_data, dict):
+        poh_val = live_scan_data.get("power_on_time", {}).get("hours")
+        if isinstance(poh_val, int):
+            live_poh = poh_val
+
+    table = (
+        selftest_payload.get("ata_smart_self_test_log", {})
+        .get("standard", {})
+        .get("table", [])
+    )
+    if not isinstance(table, list) or not table:
+        return [], ref_local_display
+
+    if live_poh is None:
+        first_hours = table[0].get("lifetime_hours") if isinstance(table[0], dict) else None
+        if isinstance(first_hours, int):
+            live_poh = first_hours
+
+    entries: list[SelfTestEntry] = []
+    for raw_entry in table:
+        if not isinstance(raw_entry, dict):
+            continue
+        t_info = raw_entry.get("type", {})
+        s_info = raw_entry.get("status", {})
+        test_type = str(t_info.get("string", "Unknown")) if isinstance(t_info, dict) else "Unknown"
+        status_text = str(s_info.get("string", "Unknown")) if isinstance(s_info, dict) else "Unknown"
+        passed = s_info.get("passed") if isinstance(s_info, dict) and isinstance(s_info.get("passed"), bool) else None
+        lh = raw_entry.get("lifetime_hours") if isinstance(raw_entry.get("lifetime_hours"), int) else None
+
+        if lh is not None and live_poh is not None:
+            hours_delta = max(0, live_poh - lh)
+            est_dt = ref_dt - timedelta(hours=hours_delta)
+            local_str = est_dt.strftime("%Y-%m-%d %H:%M %Z")
+        elif lh is not None:
+            local_str = f"{lh:,}h"
+        else:
+            local_str = ref_local_display
+
+        entries.append(
+            SelfTestEntry(
+                test_type=test_type,
+                status_text=status_text,
+                passed=passed,
+                lifetime_hours=lh,
+                local_time_str=local_str,
+            )
+        )
+    return entries, ref_local_display
+
+
+class SelfTestHistoryDialog(QDialog):
+    """Dialog showing the full SMART self-test history with local timestamps."""
+
+    def __init__(
+        self,
+        device_path: str,
+        entries: list[SelfTestEntry],
+        loc: LocalizationManager,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_ICON_CHAR} {loc.tr('selftest_history_title')} — {device_path}")
+        self.resize(740, 380)
+
+        layout = QVBoxLayout(self)
+        header_lbl = QLabel(f"<b>{device_path}</b> — {loc.tr('selftest_history_subtitle')}")
+        layout.addWidget(header_lbl)
+
+        table = QTableWidget(len(entries), 5)
+        table.setHorizontalHeaderLabels(
+            [
+                loc.tr("selftest_col_num"),
+                loc.tr("selftest_col_type"),
+                loc.tr("selftest_col_status"),
+                loc.tr("selftest_col_hours"),
+                loc.tr("selftest_col_local_time"),
+            ]
+        )
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        hdr = table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(True)
+        table.setColumnWidth(0, 60)
+        table.setColumnWidth(1, 150)
+        table.setColumnWidth(2, 220)
+        table.setColumnWidth(3, 110)
+
+        for idx, entry in enumerate(entries, start=1):
+            row_vals = [
+                str(idx),
+                entry.test_type,
+                entry.status_text,
+                f"{entry.lifetime_hours:,}" if entry.lifetime_hours is not None else "--",
+                entry.local_time_str,
+            ]
+            for c_idx, val in enumerate(row_vals):
+                item = QTableWidgetItem(val)
+                if c_idx in (0, 3):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if entry.passed is False:
+                    item.setForeground(QColor("#b71c1c"))
+                elif entry.passed is True:
+                    item.setForeground(QColor("#1b5e20"))
+                table.setItem(idx - 1, c_idx, item)
+
+        layout.addWidget(table)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        btns.rejected.connect(self.reject)
+        btns.accepted.connect(self.accept)
+        layout.addWidget(btns)
 
 
 @dataclass
@@ -815,7 +957,15 @@ class SmartWorker(QThread):
         if not self.priv_manager.is_root() and self.password is None:
             if shutil.which("pkexec"):
                 try:
-                    pk_proc = self._run_smartctl(["pkexec", *base_args])
+                    pk_env = dict(os.environ)
+                    pk_proc = subprocess.run(
+                        ["pkexec", *base_args],
+                        env=pk_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=25,
+                        check=False,
+                    )
                     pk_parsed = self._parse_json_stdout(pk_proc.stdout)
                     if self._has_drive_data(pk_parsed):
                         self.finished_scan.emit(pk_parsed)
@@ -1474,6 +1624,8 @@ class CrystalDiskCloneWindow(QMainWindow):
 
         self.worker: SmartWorker | None = None
         self.latest_data: dict[str, Any] = {}
+        self.latest_selftest_data: dict[str, Any] = {}
+        self.selftest_entries: list[SelfTestEntry] = []
         self.published_specs: PublishedSpecs | None = None
         self.priv_manager = PrivilegeManager(self, loc=self.loc)
 
@@ -1512,10 +1664,6 @@ class CrystalDiskCloneWindow(QMainWindow):
             lambda: self.start_scan(password=self.priv_manager.cached_password)
         )
         top_bar.addWidget(self.scan_btn)
-
-        self.short_test_btn = QPushButton(self.loc.tr("run_short_selftest"))
-        self.short_test_btn.clicked.connect(self.start_short_selftest)
-        top_bar.addWidget(self.short_test_btn)
 
         top_bar.addStretch()
 
@@ -1634,6 +1782,49 @@ class CrystalDiskCloneWindow(QMainWindow):
             self.info_fields[meta_key] = val_lbl
 
         summary_layout.addWidget(self.info_group, stretch=1)
+
+        selftest_frame = QFrame()
+        selftest_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        selftest_layout = QVBoxLayout(selftest_frame)
+        selftest_layout.setSpacing(6)
+
+        self.selftest_title_lbl = QLabel(f"<b>{self.loc.tr('selftest_panel_title')}</b>")
+        selftest_layout.addWidget(self.selftest_title_lbl)
+
+        self.selftest_badge = QLabel(self.loc.tr("selftest_no_data"))
+        self.selftest_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        st_font = QFont()
+        st_font.setPointSize(12)
+        st_font.setBold(True)
+        self.selftest_badge.setFont(st_font)
+        self.selftest_badge.setMinimumWidth(190)
+        self.selftest_badge.setStyleSheet(
+            "background-color: #546e7a; color: #ffffff; border-radius: 6px; padding: 6px;"
+        )
+        selftest_layout.addWidget(self.selftest_badge)
+
+        self.selftest_latest_lbl = QLabel(self.loc.tr("selftest_none_recorded"))
+        self.selftest_latest_lbl.setWordWrap(True)
+        self.selftest_latest_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        selftest_layout.addWidget(self.selftest_latest_lbl)
+
+        self.selftest_time_lbl = QLabel("--")
+        self.selftest_time_lbl.setStyleSheet("color: palette(mid);")
+        self.selftest_time_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        selftest_layout.addWidget(self.selftest_time_lbl)
+
+        selftest_layout.addStretch()
+
+        self.panel_run_short_btn = QPushButton(self.loc.tr("run_short_selftest"))
+        self.panel_run_short_btn.clicked.connect(self.start_short_selftest)
+        selftest_layout.addWidget(self.panel_run_short_btn)
+
+        self.selftest_history_btn = QPushButton(self.loc.tr("selftest_history_btn"))
+        self.selftest_history_btn.setEnabled(False)
+        self.selftest_history_btn.clicked.connect(self.open_selftest_history_dialog)
+        selftest_layout.addWidget(self.selftest_history_btn)
+
+        summary_layout.addWidget(selftest_frame)
         main_layout.addLayout(summary_layout)
 
         self.compare_summary_label = QLabel(self.loc.tr("compare_prompt_initial"))
@@ -1686,7 +1877,9 @@ class CrystalDiskCloneWindow(QMainWindow):
         self.target_dev_lbl.setText(self.loc.tr("target_device"))
         self.refresh_btn.setText(self.loc.tr("refresh_devices"))
         self.scan_btn.setText(self.loc.tr("read_smart_data"))
-        self.short_test_btn.setText(self.loc.tr("run_short_selftest"))
+        self.selftest_title_lbl.setText(f"<b>{self.loc.tr('selftest_panel_title')}</b>")
+        self.panel_run_short_btn.setText(self.loc.tr("run_short_selftest"))
+        self.selftest_history_btn.setText(self.loc.tr("selftest_history_btn"))
         self.tolerance_chk.setText(self.loc.tr("allow_tolerances"))
         self.tolerance_chk.setToolTip(self.loc.tr("allow_tolerances_tooltip"))
         self.settings_btn.setText(self.loc.tr("settings_btn"))
@@ -1862,24 +2055,43 @@ class CrystalDiskCloneWindow(QMainWindow):
     @staticmethod
     def _needs_privilege_elevation(proc: subprocess.CompletedProcess[str]) -> bool:
         combined = (proc.stderr + "\n" + proc.stdout).lower()
-        return proc.returncode in (126, 127) or (
-            proc.returncode != 0
-            and (
-                "permission denied" in combined
-                or "operation not permitted" in combined
-                or "requires root" in combined
-                or "no password was provided" in combined
-                or "not authorized" in combined
-                or "authentication failed" in combined
-            )
+        return proc.returncode != 0 and (
+            "permission denied" in combined
+            or "operation not permitted" in combined
+            or "requires root" in combined
+            or "no password was provided" in combined
         )
 
+    @staticmethod
+    def _gui_env() -> dict[str, str]:
+        env = dict(os.environ)
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY"):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+        return env
+
     def _run_elevated_smartctl(
-        self, smartctl_args: list[str], password: str | None = None, timeout: int = 15
+        self, smartctl_args: list[str], password: str | None = None, timeout: int = 20
     ) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
         cmd = ["smartctl", *smartctl_args]
         if self.priv_manager.is_root():
             return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False), password
+
+        if shutil.which("pkexec"):
+            pk_proc = subprocess.run(
+                ["pkexec", *cmd],
+                env=self._gui_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            # pkexec exit code 126 = dismissed/not authorized; 127 = not found
+            if pk_proc.returncode not in (126, 127) and not self._needs_privilege_elevation(pk_proc):
+                return pk_proc, password
+            if pk_proc.stdout.strip():
+                return pk_proc, password
 
         pwd = password if password is not None else self.priv_manager.cached_password
         if pwd:
@@ -1900,17 +2112,6 @@ class CrystalDiskCloneWindow(QMainWindow):
         if not self._needs_privilege_elevation(proc):
             return proc, None
 
-        if shutil.which("pkexec"):
-            pk_proc = subprocess.run(
-                ["pkexec", *cmd],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            if pk_proc.returncode == 0 or not self._needs_privilege_elevation(pk_proc):
-                return pk_proc, None
-
         prompted = self.priv_manager.prompt_password(
             f"Running {' '.join(cmd)} requires administrator privileges."
         )
@@ -1928,6 +2129,83 @@ class CrystalDiskCloneWindow(QMainWindow):
             self.priv_manager.invalidate_password()
             return sudo_proc, None
         return sudo_proc, prompted
+
+    def fetch_selftest_log(self, dev: str | None = None, password: str | None = None) -> None:
+        target_dev = (dev or self.device_combo.currentText()).strip()
+        if not target_dev:
+            return
+
+        candidate_arg_sets: list[list[str]] = []
+        detected_type = str(self.latest_data.get("device", {}).get("type", "")).strip()
+        if detected_type and detected_type not in {"", "scsi", "nvme"}:
+            candidate_arg_sets.append(["--json", "-d", detected_type, "-l", "selftest", target_dev])
+        candidate_arg_sets.append(["--json", "-l", "selftest", target_dev])
+        for fallback_dev_type in ("sat", "ata"):
+            candidate = ["--json", "-d", fallback_dev_type, "-l", "selftest", target_dev]
+            if candidate not in candidate_arg_sets:
+                candidate_arg_sets.append(candidate)
+
+        active_pwd = password
+        for idx, args in enumerate(candidate_arg_sets):
+            proc, active_pwd = self._run_elevated_smartctl(args, password=active_pwd)
+            if proc is None:
+                return
+            combined = (proc.stdout + "\n" + proc.stderr).lower()
+            needs_bridge_hint = (
+                "try an additional '-d" in combined
+                or "probable ata device behind a sat layer" in combined
+            )
+            if proc.stdout.strip():
+                try:
+                    loaded = json.loads(proc.stdout)
+                    if isinstance(loaded, dict):
+                        self.latest_selftest_data = loaded
+                        self._update_selftest_panel()
+                        if proc.returncode == 0 or not needs_bridge_hint:
+                            return
+                except json.JSONDecodeError:
+                    pass
+            if idx == len(candidate_arg_sets) - 1 or not needs_bridge_hint:
+                break
+
+    def _update_selftest_panel(self) -> None:
+        entries, ref_local_str = parse_selftest_entries(
+            self.latest_selftest_data, live_scan_data=self.latest_data
+        )
+        self.selftest_entries = entries
+        self.selftest_history_btn.setEnabled(bool(entries))
+
+        if not entries:
+            self.selftest_badge.setText(self.loc.tr("selftest_no_data"))
+            self.selftest_badge.setStyleSheet(
+                "background-color: #546e7a; color: #ffffff; border-radius: 6px; padding: 6px;"
+            )
+            self.selftest_latest_lbl.setText(self.loc.tr("selftest_none_recorded"))
+            self.selftest_time_lbl.setText(ref_local_str if self.latest_selftest_data else "--")
+            return
+
+        latest = entries[0]
+        if latest.passed is True:
+            badge_bg, badge_fg, badge_txt = "#1b5e20", "#ffffff", self.loc.tr("selftest_passed")
+        elif latest.passed is False:
+            badge_bg, badge_fg, badge_txt = "#c62828", "#ffffff", self.loc.tr("selftest_failed")
+        else:
+            badge_bg, badge_fg, badge_txt = "#0277bd", "#ffffff", latest.status_text
+
+        self.selftest_badge.setText(badge_txt)
+        self.selftest_badge.setStyleSheet(
+            f"background-color: {badge_bg}; color: {badge_fg}; border-radius: 6px; padding: 6px;"
+        )
+        self.selftest_latest_lbl.setText(f"{latest.status_text} ({latest.test_type})")
+        if latest.lifetime_hours is not None:
+            self.selftest_time_lbl.setText(f"{latest.local_time_str} • {latest.lifetime_hours:,}h")
+        else:
+            self.selftest_time_lbl.setText(latest.local_time_str)
+
+    def open_selftest_history_dialog(self) -> None:
+        dev = self.device_combo.currentText().strip() or "--"
+        dlg = SelfTestHistoryDialog(dev, self.selftest_entries, self.loc, parent=self)
+        dlg.exec()
 
     def start_short_selftest(self, password: str | None = None) -> None:
         dev = self.device_combo.currentText().strip()
@@ -1972,6 +2250,7 @@ class CrystalDiskCloneWindow(QMainWindow):
                 self.statusBar().showMessage(
                     self.loc.tr("status_selftest_started", device=dev)
                 )
+                self.fetch_selftest_log(dev=dev, password=active_pwd)
         except OSError as exc:
             QMessageBox.critical(
                 self,
@@ -1986,6 +2265,10 @@ class CrystalDiskCloneWindow(QMainWindow):
 
     def _on_scan_finished(self, data: dict[str, Any]) -> None:
         self.latest_data = data
+        if not self.latest_selftest_data:
+            self.fetch_selftest_log(dev=self.device_combo.currentText().strip(), password=self.priv_manager.cached_password)
+        else:
+            self._update_selftest_panel()
         self._refresh_rendered_view()
         model = str(data.get("model_name", "--"))
         serial = str(data.get("serial_number", "--"))
