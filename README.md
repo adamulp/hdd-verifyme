@@ -14,6 +14,7 @@ https://github.com/adamulp/hdd-verifyme/blob/main/poll_smart.py
 * Add optional rows to display basic partition data.
 * Add test for measuring sustained read speed.
 * Add destructive testing to measure sustained write speed using ones/zeros or randomized data from a pretest seed.
+* Add link testing feature and stats on system SATA revision vs. drive characteristics.
 * Cache smartmontools data during session and update display when switching between devices.
 * Test on OSs other than linux.
 
