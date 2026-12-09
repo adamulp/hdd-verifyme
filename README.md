@@ -5,6 +5,11 @@ SMART Drive Checker & Spec Comparison Tool
 A cross-platform desktop utility built with **Python** and **PySide6** (`smartmontools` frontend) for inspecting drive SMART telemetry, running firmware self-tests, and performing granular, tolerance-aware comparisons against seller-published drive specification CSVs.
 
 ---
+## To Do
+The GUI doesn't start extended testing or show progress bars for test cycles. It will read the history of testing though, for both short and long tests from the firmware.
+
+For extended testing, use `sudo smartctl -t long /dev/sdX` from a terminal, where X is the actual drive letter. Then using use poll_smart.py for checking time remaining.
+https://github.com/adamulp/hdd-verifyme/blob/main/poll_smart.py
 
 ## Key Features
 
