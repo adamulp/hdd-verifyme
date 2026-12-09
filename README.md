@@ -12,6 +12,8 @@ https://github.com/adamulp/hdd-verifyme/blob/main/poll_smart.py
 * Add read-testing at OS level to confirm SMART results without re-writing to the firmware history.
 * Highlight rows which depend on self-test if self-tests have never been performed.
 * Add optional rows to display basic partition data since lingering partitions.
+* Add test for measuring sustained read speed.
+* Add destructive testing to measure sustained write speed using ones/zeros or randomized data from a pretest seed.
 * Cache smartmontools data during session and update display when switching between devices.
 * Test on OSs other than linux.
 
