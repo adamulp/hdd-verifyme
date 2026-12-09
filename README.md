@@ -9,6 +9,7 @@ A cross-platform desktop utility built with **Python** and **PySide6** (`smartmo
 * The GUI doesn't start extended testing or show progress bars for test cycles. It will read the history of testing though, for both short and long tests from the firmware. For extended testing, use `sudo smartctl -t long /dev/sdX` from a terminal, where X is the actual drive letter. Then using use poll_smart.py to check time remaining.
 https://github.com/adamulp/hdd-verifyme/blob/main/poll_smart.py
 * Implement destructive write testing.
+* Add read-testing at OS level to confirm SMART results without re-writing to the firmware history.
 * Cache smartmontools data during session and update display when switching between devices.
 * Test on OSs other than linux.
 
