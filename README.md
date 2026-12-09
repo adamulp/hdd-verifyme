@@ -32,6 +32,11 @@ https://github.com/adamulp/hdd-verifyme/blob/main/poll_smart.py
 
 ## Installation & Setup by Operating System
 
+In general, if you're not using a package manager, you can download the latest release from the smartmontools repository on GitHub:
+https://github.com/smartmontools/smartmontools/releases
+
+## Installation with package managers or alternative download sources
+
 ### 1. Ubuntu / Debian Linux
 
 #### Install `smartmontools` and Python dependencies
