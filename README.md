@@ -10,6 +10,7 @@ A cross-platform desktop utility built with **Python** and **PySide6** (`smartmo
 https://github.com/adamulp/hdd-verifyme/blob/main/poll_smart.py
 * Implement destructive write testing.
 * Add read-testing at OS level to confirm SMART results without re-writing to the firmware history.
+* Highlight rows which depend on self-test if self-tests have never been performed.
 * Cache smartmontools data during session and update display when switching between devices.
 * Test on OSs other than linux.
 
