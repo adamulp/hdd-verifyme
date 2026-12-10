@@ -16,6 +16,8 @@ https://github.com/adamulp/hdd-verifyme/blob/main/poll_smart.py
 * Add destructive testing to measure sustained write speed using ones/zeros or randomized data from a pretest seed.
 * Add link testing feature and stats on system SATA revision vs. drive characteristics.
 * Cache smartmontools data during session and update display when switching between devices.
+* Expand scope of localizations to include include output values from testing.
+* Add feature to compare two or more drives.
 * Test on OSs other than linux.
 
 ---
